@@ -16,6 +16,7 @@ sealed class Settings
     public int UnmuteVk { get; set; } = 0x55;
     public int OsdX { get; set; } = -1;
     public int OsdY { get; set; } = -1;
+    public int OsdSize { get; set; } = 0; // 0 = default size (pixels)
 
     static readonly string FilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "TonorMicMute", "settings.json");

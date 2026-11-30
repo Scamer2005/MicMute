@@ -47,7 +47,7 @@ sealed class MainForm : Form
 
     readonly Panel _pageMain, _pageSet;
     readonly Label _sub;
-    readonly RoundButton _btn, _stop, _gear, _back;
+    readonly RoundButton _btn, _stop, _gear, _back, _osdPlace, _osdReset;
     readonly ToggleSwitch _activeSwitch, _autoSwitch, _osdSwitch, _soundSwitch, _unmuteSwitch;
     readonly DropButton _drop;
     readonly ToolStripMenuItem _miToggle, _miActive;
@@ -124,13 +124,13 @@ sealed class MainForm : Form
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(400, 500);
+        ClientSize = new Size(400, 520);
         Icon = LoadAppIcon(_iconOn);
 
         const int X = 24, W = 352;
 
-        _pageMain = new Panel { Location = Point.Empty, Size = new Size(400, 500), BackColor = Ui.Bg };
-        _pageSet = new Panel { Location = Point.Empty, Size = new Size(400, 500), BackColor = Ui.Bg, Visible = false };
+        _pageMain = new Panel { Location = Point.Empty, Size = new Size(400, 520), BackColor = Ui.Bg };
+        _pageSet = new Panel { Location = Point.Empty, Size = new Size(400, 520), BackColor = Ui.Bg, Visible = false };
         Controls.Add(_pageMain);
         Controls.Add(_pageSet);
 
@@ -171,7 +171,7 @@ sealed class MainForm : Form
 
         _stop = new RoundButton
         {
-            Location = new Point(X, 432), Size = new Size(W, 44), Text = "Stop background service",
+            Location = new Point(X, 452), Size = new Size(W, 44), Text = "Stop background service",
             Font = new Font("Segoe UI Semibold", 10f), Outline = true, OutlineColor = Ui.Red, Radius = 12
         };
         _pageMain.Controls.Add(_stop);
@@ -185,11 +185,23 @@ sealed class MainForm : Form
         _pageSet.Controls.Add(_back);
         _pageSet.Controls.Add(Lbl("Settings", "Segoe UI Semibold", 17f, Ui.Text, X + 50, 18, Ui.Bg));
         _autoSwitch = SwitchCard(_pageSet, 84, "Start with Windows", "Runs quietly in the system tray", _s.AutoStart);
-        _osdSwitch = SwitchCard(_pageSet, 154, "On-screen indicator", "Shows the mic status on screen", _s.OsdEnabled);
-        _soundSwitch = SwitchCard(_pageSet, 224, "Sounds", "Beeps when muting and unmuting", _s.SoundEnabled);
-        _unmuteSwitch = SwitchCard(_pageSet, 294, "Separate unmute shortcut", "A key that only unmutes", _s.UnmuteEnabled);
-        _pageSet.Controls.Add(Lbl("UNMUTE SHORTCUT", "Segoe UI Semibold", 8f, Ui.Muted, X, 366, Ui.Bg));
-        HkField(_keyUnmute, _pageSet, X, 386, W);
+        _osdSwitch = SwitchCard(_pageSet, 148, "On-screen indicator", "Shows the mic icon on screen", _s.OsdEnabled);
+        _osdPlace = new RoundButton
+        {
+            Location = new Point(X, 212), Size = new Size(224, 40), Text = "Adjust position & size",
+            Font = new Font("Segoe UI Semibold", 9.5f), Fill = Ui.Card, Radius = 12
+        };
+        _osdReset = new RoundButton
+        {
+            Location = new Point(X + 240, 212), Size = new Size(112, 40), Text = "Reset",
+            Font = new Font("Segoe UI Semibold", 9.5f), Fill = Ui.Card, Radius = 12
+        };
+        _pageSet.Controls.Add(_osdPlace);
+        _pageSet.Controls.Add(_osdReset);
+        _soundSwitch = SwitchCard(_pageSet, 264, "Sounds", "Beeps when muting and unmuting", _s.SoundEnabled);
+        _unmuteSwitch = SwitchCard(_pageSet, 328, "Separate unmute shortcut", "A key that only unmutes", _s.UnmuteEnabled);
+        _pageSet.Controls.Add(Lbl("UNMUTE SHORTCUT", "Segoe UI Semibold", 8f, Ui.Muted, X, 396, Ui.Bg));
+        HkField(_keyUnmute, _pageSet, X, 414, W);
 
         _ = Handle; // create handle so the shortcuts work while the window is hidden
 
@@ -209,6 +221,15 @@ sealed class MainForm : Form
         _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowWindow(); };
         _tray.Icon = _iconOff;
         _tray.Visible = true;
+
+        _osd.PosX = _s.OsdX; _osd.PosY = _s.OsdY; _osd.IconSize = _s.OsdSize;
+        _osd.Changed += (loc, size) => { _s.OsdX = loc.X; _s.OsdY = loc.Y; _s.OsdSize = size; _s.Save(); };
+        _osdPlace.Click += (_, _) => ToggleOsdEdit();
+        _osdReset.Click += (_, _) =>
+        {
+            _osd.ResetPlacement();
+            _s.OsdX = -1; _s.OsdY = -1; _s.OsdSize = 0; _s.Save();
+        };
 
         // ----- events -----
         FillDevices();
@@ -230,7 +251,7 @@ sealed class MainForm : Form
         {
             if (_loading) return;
             _s.OsdEnabled = _osdSwitch.On; _s.Save();
-            if (_s.OsdEnabled) { bool m = _lastMuted ?? false; _osd.Flash(m, m ? _iconMuted : _iconOn); }
+            if (_s.OsdEnabled) _osd.Flash(_lastMuted ?? false);
         };
         _soundSwitch.Toggled += (_, _) =>
         {
@@ -256,8 +277,17 @@ sealed class MainForm : Form
         _timer.Start();
     }
 
+    void ToggleOsdEdit()
+    {
+        if (_osd.Editing) _osd.EndEdit();
+        else _osd.BeginEdit(_lastMuted ?? false);
+        _osdPlace.Text = _osd.Editing ? "Done" : "Adjust position & size";
+        _osdPlace.Fill = _osd.Editing ? Ui.Accent : Ui.Card;
+    }
+
     void ShowPage(bool settings)
     {
+        if (_osd.Editing) ToggleOsdEdit();
         _pageMain.Visible = !settings;
         _pageSet.Visible = settings;
         ActiveControl = null;
@@ -334,7 +364,7 @@ sealed class MainForm : Form
     void Feedback(bool muted)
     {
         if (_s.SoundEnabled) { try { (muted ? _sndMute : _sndUnmute).Play(); } catch { } }
-        if (_s.OsdEnabled) { try { _osd.Flash(muted, muted ? _iconMuted : _iconOn); } catch { } }
+        if (_s.OsdEnabled) { try { _osd.Flash(muted); } catch { } }
     }
 
     void SetBtn(string text, Color fill, bool enabled) { _btn.Text = text; _btn.Fill = fill; _btn.Enabled = enabled; }
@@ -628,21 +658,8 @@ sealed class MainForm : Form
         using var bmp = new Bitmap(32, 32);
         using (var g = Graphics.FromImage(bmp))
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
             var col = state == IconState.Live ? Ui.Green : state == IconState.Muted ? Ui.Red : Color.FromArgb(140, 140, 150);
-            using var br = new SolidBrush(col);
-            using var pen = new Pen(col, 3f);
-            using (var body = Ui.Round(new Rectangle(11, 3, 10, 16), 5)) g.FillPath(br, body);
-            g.DrawArc(pen, 6, 8, 20, 17, 0, 180);
-            g.DrawLine(pen, 16, 25, 16, 29);
-            g.DrawLine(pen, 10, 29, 22, 29);
-            if (state == IconState.Muted)
-            {
-                using var white = new Pen(Color.White, 6f);
-                using var red = new Pen(Ui.Red, 3.5f);
-                g.DrawLine(white, 4, 4, 28, 28);
-                g.DrawLine(red, 4, 4, 28, 28);
-            }
+            Ui.DrawMic(g, 32, col, state == IconState.Muted);
         }
         IntPtr h = bmp.GetHicon();
         var icon = (Icon)Icon.FromHandle(h).Clone();
