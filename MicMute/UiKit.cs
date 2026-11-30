@@ -1,4 +1,6 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace MicMute;
 
@@ -29,6 +31,28 @@ static class Ui
         p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
         p.CloseFigure();
         return p;
+    }
+
+    // mic glyph on a 32x32 design grid, scaled to "size" (used by tray icon and on-screen indicator)
+    public static void DrawMic(Graphics g, float size, Color col, bool muted)
+    {
+        var state = g.Save();
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.ScaleTransform(size / 32f, size / 32f);
+        using var br = new SolidBrush(col);
+        using var pen = new Pen(col, 3f);
+        using (var body = Round(new Rectangle(11, 3, 10, 16), 5)) g.FillPath(br, body);
+        g.DrawArc(pen, 6, 8, 20, 17, 0, 180);
+        g.DrawLine(pen, 16, 25, 16, 29);
+        g.DrawLine(pen, 10, 29, 22, 29);
+        if (muted)
+        {
+            using var white = new Pen(Color.White, 6f);
+            using var slash = new Pen(col, 3.5f);
+            g.DrawLine(white, 4, 4, 28, 28);
+            g.DrawLine(slash, 4, 4, 28, 28);
+        }
+        g.Restore(state);
     }
 
     public static Color Lighten(Color c, int a = 20) =>
@@ -247,11 +271,43 @@ sealed class DropButton : Control
 
 sealed class OsdForm : Form
 {
+    const int MinSize = 24, MaxSize = 320;
+    static readonly float DpiScale = GetScale();
+
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc,
+        ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr hdc);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hwnd, int index, int value);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+
     readonly System.Windows.Forms.Timer _t = new() { Interval = 30 };
-    Icon? _icon;
-    string _text = "";
-    Color _accent = Ui.Green;
-    int _hold;
+    bool _muted;
+    int _hold, _alpha;
+    bool _fadeIn;
+    int _mode;                       // 0 none, 1 move, 2 TL, 3 TR, 4 BL, 5 BR
+    Point _startCursor;
+    Rectangle _startBounds;
+
+    public int PosX = -1, PosY = -1;  // -1/-1 = default (bottom center)
+    public int IconSize;              // 0 = default size
+    public bool Editing { get; private set; }
+    public event Action<Point, int>? Changed;
+
+    static float GetScale()
+    {
+        using var g = Graphics.FromHwnd(IntPtr.Zero);
+        return g.DpiX / 96f;
+    }
 
     public OsdForm()
     {
@@ -259,17 +315,21 @@ sealed class OsdForm : Form
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
-        BackColor = Ui.Card;
-        Size = new Size(260, 64);
-        DoubleBuffered = true;
-        using var path = Ui.Round(new Rectangle(0, 0, Width, Height), 16);
-        Region = new Region(path);
-        Opacity = 0;
+        Size = new Size(44, 44);
         _t.Tick += (_, _) =>
         {
-            if (_hold > 0) { _hold--; return; }
-            Opacity -= 0.1;
-            if (Opacity <= 0.05) { _t.Stop(); Hide(); Opacity = 0; }
+            if (_fadeIn)
+            {
+                _alpha = Math.Min(255, _alpha + 64);   // quick fade-in
+                if (_alpha >= 255) _fadeIn = false;
+            }
+            else if (_hold > 0) _hold--;               // hold
+            else
+            {
+                _alpha -= 28;                          // fade-out
+                if (_alpha <= 0) { _t.Stop(); _alpha = 0; Hide(); return; }
+            }
+            Render();                                  // redraw on EVERY tick, not only while fading
         };
     }
 
@@ -280,36 +340,212 @@ sealed class OsdForm : Form
         get
         {
             var cp = base.CreateParams;
-            cp.ExStyle |= 0x80 | 0x20 | 0x08000000 | 0x80000; // toolwindow, click-through, no-activate, layered
+            cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x20; // layered, toolwindow, no-activate, click-through
             return cp;
         }
     }
 
-    public void Flash(bool muted, Icon icon)
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e) { }
+
+    int PixelSize => Math.Clamp(IconSize > 0 ? IconSize : (int)Math.Round(44 * DpiScale), MinSize, MaxSize);
+
+    Rectangle Target()
     {
-        _icon = icon;
-        _text = muted ? "Microphone muted" : "Microphone live";
-        _accent = muted ? Ui.Red : Ui.Green;
+        int s = PixelSize;
         var wa = Screen.PrimaryScreen!.WorkingArea;
-        Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Bottom - Height - 110);
-        Opacity = 1;
-        _hold = 1100 / 30;
-        Invalidate();
+        var p = new Point(wa.Left + (wa.Width - s) / 2, wa.Bottom - s - 110);
+        if (!(PosX == -1 && PosY == -1))
+        {
+            var r = new Rectangle(PosX, PosY, s, s);
+            if (Screen.AllScreens.Any(sc => sc.WorkingArea.IntersectsWith(r))) p = new Point(PosX, PosY);
+        }
+        return new Rectangle(p, new Size(s, s));
+    }
+
+    void SetClickThrough(bool on)
+    {
+        if (!IsHandleCreated) return;
+        int ex = GetWindowLong(Handle, -20);
+        ex = on ? ex | 0x20 : ex & ~0x20;
+        SetWindowLong(Handle, -20, ex);
+    }
+
+    // show the window and draw it right away (plus once more after the show has settled)
+    void ShowAndRender()
+    {
         if (!Visible) Show();
+        Render();
+        if (IsHandleCreated) BeginInvoke(new Action(Render));
+    }
+
+    // short flash after a mute change: fade in, hold, fade out
+    public void Flash(bool muted)
+    {
+        if (Editing) return;
+        _muted = muted;
+        Bounds = Target();
+        _alpha = 80;
+        _fadeIn = true;
+        _hold = 1000 / 30;
+        ShowAndRender();
+        _t.Stop();
         _t.Start();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    // like the Discord overlay: drag to move, drag a corner (or use the mouse wheel) to resize
+    public void BeginEdit(bool muted)
     {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using var path = Ui.Round(new Rectangle(1, 1, Width - 3, Height - 3), 15);
-        using var pen = new Pen(Ui.Border, 1.5f);
-        g.DrawPath(pen, path);
-        using var bar = new SolidBrush(_accent);
-        g.FillEllipse(bar, 22, Height / 2 - 5, 10, 10);
-        if (_icon != null) g.DrawIcon(_icon, new Rectangle(44, Height / 2 - 16, 32, 32));
-        TextRenderer.DrawText(g, _text, new Font("Segoe UI Semibold", 12.5f), new Rectangle(86, 0, Width - 96, Height),
-            Ui.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        Editing = true;
+        _t.Stop();
+        _muted = muted;
+        Bounds = Target();
+        _alpha = 255;
+        _fadeIn = false;
+        ShowAndRender();
+        SetClickThrough(false);
+        Render();
+    }
+
+    public void EndEdit()
+    {
+        Editing = false;
+        _mode = 0;
+        _t.Stop();
+        _alpha = 0;
+        SetClickThrough(true);
+        Hide();
+    }
+
+    public void ResetPlacement()
+    {
+        PosX = -1; PosY = -1; IconSize = 0;
+        if (Visible) { Bounds = Target(); Render(); }
+    }
+
+    void Render()
+    {
+        if (!IsHandleCreated || Width <= 0 || Height <= 0) return;
+        using var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            if (Editing)
+            {
+                using var fill = new SolidBrush(Color.FromArgb(70, 20, 20, 26));
+                g.FillRectangle(fill, 0, 0, Width, Height);
+                using var pen = new Pen(Color.FromArgb(230, 255, 255, 255), 1.5f) { DashStyle = DashStyle.Dash };
+                g.DrawRectangle(pen, 1, 1, Width - 3, Height - 3);
+            }
+            Ui.DrawMic(g, Math.Min(Width, Height), _muted ? Ui.Red : Ui.Green, _muted);
+            if (Editing)
+            {
+                using var hb = new SolidBrush(Ui.Accent);
+                const int hs = 8;
+                g.FillRectangle(hb, 0, 0, hs, hs);
+                g.FillRectangle(hb, Width - hs, 0, hs, hs);
+                g.FillRectangle(hb, 0, Height - hs, hs, hs);
+                g.FillRectangle(hb, Width - hs, Height - hs, hs, hs);
+            }
+        }
+
+        IntPtr screen = GetDC(IntPtr.Zero);
+        IntPtr mem = CreateCompatibleDC(screen);
+        IntPtr hbmp = bmp.GetHbitmap(Color.FromArgb(0));
+        IntPtr old = SelectObject(mem, hbmp);
+        try
+        {
+            var size = new SIZE { cx = Width, cy = Height };
+            var src = new POINT();
+            var dst = new POINT { x = Left, y = Top };
+            var bf = new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = (byte)Math.Clamp(_alpha, 0, 255), AlphaFormat = 1 };
+            UpdateLayeredWindow(Handle, screen, ref dst, ref size, mem, ref src, 0, ref bf, 2);
+        }
+        finally
+        {
+            SelectObject(mem, old);
+            DeleteObject(hbmp);
+            DeleteDC(mem);
+            ReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
+    int Hit(Point p)
+    {
+        int h = Math.Min(12, Width / 3);
+        bool l = p.X < h, r = p.X >= Width - h, t = p.Y < h, b = p.Y >= Height - h;
+        if (t && l) return 2;
+        if (t && r) return 3;
+        if (b && l) return 4;
+        if (b && r) return 5;
+        return 1;
+    }
+
+    void Commit()
+    {
+        PosX = Left; PosY = Top; IconSize = Width;
+        Changed?.Invoke(Location, Width);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (!Editing || e.Button != MouseButtons.Left) return;
+        _mode = Hit(e.Location);
+        _startCursor = Cursor.Position;
+        _startBounds = Bounds;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!Editing) return;
+        if (_mode == 0)
+        {
+            int h = Hit(e.Location);
+            Cursor = h == 1 ? Cursors.SizeAll : (h == 2 || h == 5) ? Cursors.SizeNWSE : Cursors.SizeNESW;
+            return;
+        }
+        var c = Cursor.Position;
+        int dx = c.X - _startCursor.X, dy = c.Y - _startCursor.Y;
+        if (_mode == 1)
+        {
+            Location = new Point(_startBounds.X + dx, _startBounds.Y + dy);
+        }
+        else
+        {
+            int sx = (_mode == 3 || _mode == 5) ? 1 : -1;
+            int sy = (_mode == 4 || _mode == 5) ? 1 : -1;
+            int s = Math.Clamp(_startBounds.Width + (sx * dx + sy * dy) / 2, MinSize, MaxSize);
+            int x = sx < 0 ? _startBounds.Right - s : _startBounds.X;
+            int y = sy < 0 ? _startBounds.Bottom - s : _startBounds.Y;
+            Bounds = new Rectangle(x, y, s, s);
+            Render();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (_mode == 0) return;
+        _mode = 0;
+        Commit(); // auto-save on release
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (!Editing) return;
+        int s = Math.Clamp(Width + (e.Delta > 0 ? 4 : -4), MinSize, MaxSize);
+        Bounds = new Rectangle(Left + (Width - s) / 2, Top + (Height - s) / 2, s, s);
+        Render();
+        Commit();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _t.Dispose();
+        base.Dispose(disposing);
     }
 }
